@@ -1,13 +1,19 @@
-# hitcronet-node
+# hitcronet
 
 Node.js implementation of [hitcronet](https://github.com/mr-keras/hitcronet), intended to expose Cronet-backed HTTP requests from JavaScript.
 
-> **Status: early native core.** The Node-API addon now starts the bundled Cronet engine and supports asynchronous buffered requests, response headers/body, user agent, proxy, certificate verification, and client shutdown. Streaming, uploads, retries, TLS/JA3/JA4 profiles, WebSockets, and platform packaging are still being added. The package does not silently use Node's `fetch`, which would have different TLS and HTTP behavior.
+> **Status: native core.** The package includes the Cronet libraries for macOS arm64, Linux x64, and Windows x64. It builds the Node-API addon during installation and starts the matching bundled Cronet library automatically. Buffered requests, uploads, retries, streaming, WebSockets, response headers/body, proxy, and client shutdown are implemented. TLS/JA3/JA4 profile validation and additional platform builds are still being completed.
+
+## Installation
+
+```sh
+npm install hitcronet
+```
 
 ## Requirements
 
 - Node.js 20+
-- A Cronet native library built with the hitcronet patches for each supported platform
+- A C++ compiler is needed only when npm builds the Node-API addon during installation.
 
 ## Development
 
@@ -19,7 +25,7 @@ npm run lint
 ## Planned API
 
 ```js
-import { Client } from 'hitcronet-node';
+import { Client } from 'hitcronet';
 
 const client = new Client({ timeout: 30_000 });
 try {
@@ -30,7 +36,7 @@ try {
 }
 ```
 
-Build the local addon with `npm run build:native`. Set `HITCRONET_LIBRARY` to a Cronet library built with the hitcronet patches, or pass `libraryPath` to `Client`. The next milestones are cancellation/timeouts, streaming, uploads, profiles, WebSockets, and platform packaging.
+The package selects the bundled Cronet library for the current OS and CPU (macOS arm64, Linux x64, or Windows x64). Pass `libraryPath` or set `HITCRONET_LIBRARY` only when using a custom Cronet build. The included native binaries retain the notices in `THIRD_PARTY_NOTICES.txt`.
 
 ## License
 

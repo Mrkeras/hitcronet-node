@@ -132,6 +132,9 @@ struct Request {
   Client* client;
   Ptr request = nullptr, params = nullptr, callback = nullptr, buffer = nullptr;
   Ptr upload = nullptr;
+  bool streaming = false, owned_buffer = false;
+  uint32_t stream_id = 0;
+  napi_ref owner = nullptr;
   std::vector<void*> callbacks;
   std::string method, url;
   std::vector<std::pair<std::string, std::string>> headers;
@@ -155,6 +158,7 @@ struct Request {
 struct Client {
   Api api;
   Ptr engine = nullptr, executor = nullptr;
+  std::recursive_mutex callback_lock;
   std::mutex lock;
   bool closed = false;
 };
@@ -163,6 +167,9 @@ static std::mutex global_lock;
 static std::unordered_map<Ptr, Client*> executors;
 static std::unordered_map<Ptr, Request*> requests;
 static std::unordered_map<Ptr, Request*> upload_requests;
+static std::unordered_map<uint32_t, Request*> streams;
+static std::atomic<uint32_t> next_stream_id{1};
+struct Event { Request* request; int kind; };
 
 static bool upload_available(const Api& api) {
   return api.UploadDataProvider_CreateWith && api.UploadDataProvider_Destroy &&
@@ -203,9 +210,9 @@ static void upload_close(Ptr) {}
 static void execute(Ptr executor, Ptr runnable);
 
 static void finish_request(Request* r, const char* error) {
-  if (r->done.exchange(true)) return;
+  if (!r || r->done.exchange(true)) return;
   if (error) r->error = error;
-  napi_call_threadsafe_function(r->tsfn, r, napi_tsfn_blocking);
+  napi_call_threadsafe_function(r->tsfn, new Event{r, 2}, napi_tsfn_blocking);
 }
 
 static Request* request_from_callback(Ptr callback) {
@@ -229,6 +236,12 @@ static void response_started(Ptr callback, Ptr, Ptr info) {
   }
   r->buffer = r->client->api.Buffer_Create();
   r->client->api.Buffer_InitWithAlloc(r->buffer, 65536);
+  r->owned_buffer = true;
+  if (r->streaming) {
+    napi_call_threadsafe_function(r->tsfn, new Event{r, 0}, napi_tsfn_blocking);
+    return;
+  }
+  r->owned_buffer = false;
   if (r->client->api.UrlRequest_Read(r->request, r->buffer) != 0) finish_request(r, "Cronet UrlRequest_Read failed");
 }
 
@@ -245,10 +258,16 @@ static void redirect_received(Ptr callback, Ptr, Ptr, const char* location) {
 static void read_completed(Ptr callback, Ptr, Ptr, Ptr buffer, U64 size) {
   Request* r = request_from_callback(callback);
   if (!r || r->done) return;
+  r->buffer = buffer; r->owned_buffer = true;
   U64 capacity = r->client->api.Buffer_GetSize(buffer);
   if (size > capacity) { finish_request(r, "Cronet returned an invalid buffer length"); return; }
   auto* data = static_cast<unsigned char*>(r->client->api.Buffer_GetData(buffer));
   r->content.insert(r->content.end(), data, data + size);
+  if (r->streaming) {
+    napi_call_threadsafe_function(r->tsfn, new Event{r, 1}, napi_tsfn_blocking);
+    return;
+  }
+  r->owned_buffer = false;
   if (r->client->api.UrlRequest_Read(r->request, buffer) != 0) finish_request(r, "Cronet UrlRequest_Read failed");
 }
 
@@ -272,8 +291,11 @@ static void execute(Ptr executor, Ptr runnable) {
     auto it = executors.find(executor);
     if (it != executors.end()) c = it->second;
   }
-  if (c && runnable) c->api.Runnable_Run(runnable);
-  if (c && runnable) c->api.Runnable_Destroy(runnable);
+  if (c && runnable) {
+    std::lock_guard<std::recursive_mutex> guard(c->callback_lock);
+    c->api.Runnable_Run(runnable);
+    c->api.Runnable_Destroy(runnable);
+  }
 }
 
 static napi_value make_error(napi_env env, const char* message) {
@@ -284,9 +306,42 @@ static napi_value make_error(napi_env env, const char* message) {
   return result;
 }
 
-static void tsfn_call(napi_env env, napi_value, void*, void* data) {
-  Request* r = static_cast<Request*>(data);
-  if (r->error.empty()) {
+static napi_value cancel_request(napi_env env, napi_callback_info info) {
+  void* data = nullptr;
+  napi_get_cb_info(env, info, nullptr, nullptr, nullptr, &data);
+  auto* r = static_cast<Request*>(data);
+  if (r && !r->done) {
+    r->client->api.UrlRequest_Cancel(r->request);
+  }
+  napi_value undefined;
+  napi_get_undefined(env, &undefined);
+  return undefined;
+}
+
+static void tsfn_call(napi_env env, napi_value callback, void*, void* data) {
+  auto* event = static_cast<Event*>(data);
+  Request* r = event->request;
+  int kind = event->kind;
+  delete event;
+  std::lock_guard<std::recursive_mutex> guard(r->client->callback_lock);
+  if (!env) return;
+  if (kind == 1) {
+    napi_value chunk, ignored, undefined; void* copy;
+    napi_create_buffer_copy(env, r->content.size(), r->content.data(), &copy, &chunk);
+    r->content.clear();
+    napi_get_undefined(env, &undefined);
+    napi_call_function(env, undefined, callback, 1, &chunk, &ignored);
+    return;
+  }
+  if (r->streaming && kind == 2) {
+    napi_value value, ignored, undefined;
+    if (r->error.empty()) napi_get_null(env, &value);
+    else value = make_error(env, r->error.c_str());
+    napi_get_undefined(env, &undefined);
+    napi_call_function(env, undefined, callback, 1, &value, &ignored);
+    // Failures before headers must reject the response promise as well.
+    if (!r->status) napi_reject_deferred(env, r->deferred, make_error(env, r->error.c_str()));
+  } else if (r->error.empty()) {
     napi_value result, value, body, headers;
     napi_create_object(env, &result);
     napi_create_int32(env, r->status, &value); napi_set_named_property(env, result, "status", value);
@@ -304,24 +359,28 @@ static void tsfn_call(napi_env env, napi_value, void*, void* data) {
     napi_set_named_property(env, result, "headers", headers);
     void* copy = nullptr; napi_create_buffer_copy(env, r->content.size(), r->content.data(), &copy, &body);
     napi_set_named_property(env, result, "body", body);
+    napi_create_uint32(env, r->stream_id, &value); napi_set_named_property(env, result, "streamId", value);
     napi_resolve_deferred(env, r->deferred, result);
   } else {
     napi_reject_deferred(env, r->deferred, make_error(env, r->error.c_str()));
   }
+  if (kind == 0) return;
   napi_release_threadsafe_function(r->tsfn, napi_tsfn_release);
   r->tsfn = nullptr;
-  { std::lock_guard<std::mutex> guard(global_lock); requests.erase(r->callback); }
+  { std::lock_guard<std::mutex> guard(global_lock); requests.erase(r->callback); streams.erase(r->stream_id); }
   if (r->upload) {
     std::lock_guard<std::mutex> guard(global_lock);
     upload_requests.erase(r->upload);
     r->client->api.UploadDataProvider_Destroy(r->upload);
     r->upload = nullptr;
   }
+  if (r->owned_buffer && r->buffer) r->client->api.Buffer_Destroy(r->buffer);
   // Cronet owns the buffer after UrlRequest_Read; it is released on the
   // terminal callback. Destroying it here double-frees on some builds.
   r->client->api.UrlRequest_Destroy(r->request);
   r->client->api.UrlRequestParams_Destroy(r->params);
   r->client->api.UrlRequestCallback_Destroy(r->callback);
+  napi_delete_reference(env, r->owner);
   delete r;
 }
 
@@ -370,7 +429,9 @@ static napi_value create_client(napi_env env, napi_callback_info info) {
 static napi_value request(napi_env env, napi_callback_info info) {
   size_t argc = 2; napi_value argv[2]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
   Client* c = nullptr; napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&c));
+  if (!c || c->closed) { napi_throw_error(env, nullptr, "Client is closed"); return nullptr; }
   auto* r = new Request(); r->client = c;
+  napi_create_reference(env, argv[0], 1, &r->owner);
   napi_value value; size_t n;
   napi_get_named_property(env, argv[1], "method", &value); napi_get_value_string_utf8(env, value, nullptr, 0, &n); r->method.resize(n); napi_get_value_string_utf8(env, value, r->method.data(), n + 1, &n);
   napi_get_named_property(env, argv[1], "url", &value); napi_get_value_string_utf8(env, value, nullptr, 0, &n); r->url.resize(n); napi_get_value_string_utf8(env, value, r->url.data(), n + 1, &n);
@@ -410,8 +471,17 @@ static napi_value request(napi_env env, napi_callback_info info) {
     }
   }
   napi_value promise; napi_create_promise(env, &r->deferred, &promise);
+  napi_value cancel; napi_create_function(env, "cancel", NAPI_AUTO_LENGTH, cancel_request, r, &cancel);
+  napi_set_named_property(env, promise, "cancel", cancel);
   napi_value name; napi_create_string_utf8(env, "hitcronet.request", NAPI_AUTO_LENGTH, &name);
-  napi_create_threadsafe_function(env, nullptr, nullptr, name, 0, 1, nullptr, nullptr, nullptr, tsfn_call, &r->tsfn);
+  napi_value on_event = nullptr; bool has_event = false;
+  napi_has_named_property(env, argv[1], "onEvent", &has_event);
+  if (has_event) {
+    napi_get_named_property(env, argv[1], "onEvent", &on_event);
+    r->streaming = true; r->stream_id = next_stream_id++;
+    std::lock_guard<std::mutex> guard(global_lock); streams[r->stream_id] = r;
+  }
+  napi_create_threadsafe_function(env, on_event, nullptr, name, 0, 1, nullptr, nullptr, nullptr, tsfn_call, &r->tsfn);
   r->request = c->api.UrlRequest_Create(); r->params = c->api.UrlRequestParams_Create();
   c->api.UrlRequestParams_http_method_set(r->params, r->method.c_str());
   for (const auto& entry : r->headers) {
@@ -445,6 +515,26 @@ static napi_value request(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+static napi_value stream_control(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+  uint32_t id = 0; bool cancel = false;
+  napi_get_value_uint32(env, argv[0], &id);
+  if (argc > 1) napi_get_value_bool(env, argv[1], &cancel);
+  Request* r = nullptr;
+  { std::lock_guard<std::mutex> guard(global_lock); auto it = streams.find(id); if (it != streams.end()) r = it->second; }
+  if (r) {
+    std::lock_guard<std::recursive_mutex> guard(r->client->callback_lock);
+    if (!r->done) {
+      if (cancel) r->client->api.UrlRequest_Cancel(r->request);
+      else if (r->owned_buffer) {
+        r->owned_buffer = false;
+        if (r->client->api.UrlRequest_Read(r->request, r->buffer) != 0) finish_request(r, "Cronet UrlRequest_Read failed");
+      }
+    }
+  }
+  napi_value undefined; napi_get_undefined(env, &undefined); return undefined;
+}
+
 static napi_value close_client(napi_env env, napi_callback_info info) {
   size_t argc = 1; napi_value argv[1]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
   Client* c = nullptr; napi_get_value_external(env, argv[0], reinterpret_cast<void**>(&c));
@@ -452,12 +542,17 @@ static napi_value close_client(napi_env env, napi_callback_info info) {
   napi_value undefined; napi_get_undefined(env, &undefined); return undefined;
 }
 
+#include "websocket.inc"
+
 static napi_value init(napi_env env, napi_value exports) {
   napi_property_descriptor props[] = {
+    {"wsCreate", nullptr, ws_create, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"wsAction", nullptr, ws_action, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"createClient", nullptr, create_client, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"request", nullptr, request, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"streamControl", nullptr, stream_control, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"close", nullptr, close_client, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
-  napi_define_properties(env, exports, 3, props); return exports;
+  napi_define_properties(env, exports, 6, props); return exports;
 }
 NAPI_MODULE(NODE_GYP_MODULE_NAME, init)

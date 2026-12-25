@@ -4,12 +4,16 @@ import { createServer } from 'node:http';
 import { AsyncClient, RetryConfig, RequestCancelled } from '../src/index.js';
 
 const libraryPath = process.env.HITCRONET_TEST_LIBRARY;
-test('real Cronet: retry, method safety, exhaustion, OPTIONS and signal guard', { skip: !libraryPath }, async () => {
+test('real Cronet: retry, method safety, exhaustion, OPTIONS and AbortSignal cancellation', { skip: !libraryPath }, async () => {
   const counts = new Map();
   const server = createServer((req, res) => {
     const key = req.method + req.url;
     const count = (counts.get(key) ?? 0) + 1;
     counts.set(key, count);
+    if (req.url === '/slow') {
+      setTimeout(() => { res.writeHead(200); res.end('slow'); }, 500);
+      return;
+    }
     const failed = req.url === '/exhaust' || count === 1;
     res.writeHead(failed ? 503 : 200, { 'content-type': 'text/plain', 'retry-after': '0' });
     res.end(failed ? 'retry' : 'done');
@@ -29,9 +33,12 @@ test('real Cronet: retry, method safety, exhaustion, OPTIONS and signal guard', 
     assert.equal(opt.status, 200); assert.equal(opt.retryCount, 1);
     await assert.rejects(client.get('/bad', { retry: Infinity }), TypeError);
     await assert.rejects(client.get('/bad', { signal: AbortSignal.abort() }), RequestCancelled);
-    await assert.rejects(client.get('/bad', { signal: new AbortController().signal }), /not implemented/);
-    assert.equal(counts.has('GET/bad'), false);
-    console.log('Cronet: GET retries=1; POST requests=1; exhaustion requests=3; null retry requests=1; OPTIONS retries=1; signal guard requests=0');
+    const controller = new AbortController();
+    const aborted = client.get('/slow', { signal: controller.signal });
+    setTimeout(() => controller.abort(), 20);
+    await assert.rejects(aborted, RequestCancelled);
+    assert.equal(counts.get('GET/slow'), 1);
+    console.log('Cronet: GET retries=1; POST requests=1; exhaustion requests=3; null retry requests=1; OPTIONS retries=1; AbortSignal canceled one native request');
   } finally {
     await client.aclose();
     await new Promise(resolve => server.close(resolve));

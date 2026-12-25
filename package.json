@@ -1,15 +1,43 @@
 {
-  "name": "hitcronet-node",
+  "name": "hitcronet",
   "version": "0.1.0",
   "description": "Node.js bindings for hitcronet and the Chromium Cronet network stack",
   "type": "module",
   "main": "./src/index.js",
-  "exports": { ".": "./src/index.js" },
-  "engines": { "node": ">=20" },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build:native": "node scripts/build-native.js",
     "test": "node --test",
-    "lint": "node --check src/index.js"
+    "lint": "node --check src/index.js",
+    "prepack": "npm run build:native",
+    "install": "npm run build:native"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "files": [
+    "src",
+    "native",
+    "scripts",
+    "vendor",
+    "build/Release/*.node",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt",
+    "profiles"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mrkeras/hitcronet-node.git"
+  },
+  "homepage": "https://github.com/Mrkeras/hitcronet-node",
+  "bugs": {
+    "url": "https://github.com/Mrkeras/hitcronet-node/issues"
+  }
 }
