@@ -27,7 +27,10 @@
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.txt",
-    "profiles"
+    "profiles",
+    "README_EN.md",
+    "CHANGELOG.md",
+    "docs"
   ],
   "publishConfig": {
     "access": "public"
