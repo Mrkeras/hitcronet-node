@@ -33,8 +33,36 @@ export class RetryConfig {
     this.maxRetries = options.maxRetries ?? 3;
     this.backoffFactor = options.backoffFactor ?? 0.5;
     this.maxDelay = options.maxDelay ?? 30;
+    this.allowedMethods = options.allowedMethods ?? ['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE'];
     this.statusCodes = options.statusCodes ?? [429, 502, 503, 504];
+    this.respectRetryAfter = options.respectRetryAfter ?? true;
+    if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) throw new RangeError('maxRetries must be a non-negative safe integer');
+    for (const key of ['backoffFactor', 'maxDelay']) {
+      if (typeof this[key] !== 'number' || !Number.isFinite(this[key]) || this[key] < 0) throw new RangeError(`${key} must be finite and non-negative`);
+    }
+    if (!Array.isArray(this.allowedMethods) || this.allowedMethods.some(m => typeof m !== 'string' || !/^[A-Za-z]+$/.test(m))) throw new TypeError('allowedMethods must be an array of HTTP method names');
+    if (!Array.isArray(this.statusCodes) || this.statusCodes.some(s => !Number.isInteger(s) || s < 400 || s > 599)) throw new RangeError('statusCodes must be an array of HTTP error statuses');
+    if (typeof this.respectRetryAfter !== 'boolean') throw new TypeError('respectRetryAfter must be boolean');
+    this.allowedMethods = Object.freeze(this.allowedMethods.map(m => m.toUpperCase()));
+    this.statusCodes = Object.freeze([...this.statusCodes]);
+    Object.freeze(this);
   }
+  delay(retryNumber, retryAfter = null) {
+    if (!Number.isSafeInteger(retryNumber) || retryNumber < 1) throw new RangeError('retryNumber must be a positive safe integer');
+    if (this.respectRetryAfter && retryAfter) {
+      const text = String(retryAfter).trim();
+      const seconds = /^\d+$/.test(text) ? Number(text) : (Date.parse(text) - Date.now()) / 1000;
+      if (!Number.isNaN(seconds)) return Math.min(this.maxDelay, Math.max(0, seconds));
+    }
+    return Math.min(this.maxDelay, this.backoffFactor * 2 ** Math.min(retryNumber - 1, 60));
+  }
+}
+
+function retryConfig(value) {
+  if (value instanceof RetryConfig) return value;
+  if (value === null || value === undefined) return new RetryConfig({ maxRetries: 0 });
+  if (Number.isSafeInteger(value) && value >= 0) return new RetryConfig({ maxRetries: value });
+  throw new TypeError('retry must be a RetryConfig, non-negative safe integer, or null');
 }
 
 export class Response {
@@ -46,10 +74,14 @@ export class Response {
     this.protocol = raw.protocol;
     this.headers = new Headers(raw.headers);
     this._body = Buffer.from(raw.body);
+    this.body = this._body;
   }
   get ok() { return this.status >= 200 && this.status < 400; }
   get content() { return this._body; }
   get text() { return this._body.toString('utf8'); }
+  get status_code() { return this.status; }
+  getHeader(name, fallback = undefined) { return this.headers.get(name) ?? fallback; }
+  getHeaders(name) { const value = this.headers.get(name); return value === null ? [] : [value]; }
   json() { return JSON.parse(this.text); }
   async arrayBuffer() { return this._body.buffer.slice(this._body.byteOffset, this._body.byteOffset + this._body.byteLength); }
   async bytes() { return Buffer.from(this._body); }
@@ -58,7 +90,9 @@ export class Response {
     if (!Number.isInteger(chunkSize) || chunkSize <= 0) throw new RangeError('chunkSize must be a positive integer');
     for (let offset = 0; offset < this._body.length; offset += chunkSize) yield this._body.subarray(offset, offset + chunkSize);
   }
+  iter_content(chunkSize = 65536) { return this.iterContent(chunkSize); }
   async *aiterContent(chunkSize = 65536) { yield* this.iterContent(chunkSize); }
+  aiter_content(chunkSize = 65536) { return this.aiterContent(chunkSize); }
   *iterLines(chunkSize = 65536) {
     let pending = '';
     for (const chunk of this.iterContent(chunkSize)) {
@@ -69,6 +103,7 @@ export class Response {
     }
     if (pending) yield pending;
   }
+  iter_lines(chunkSize = 65536) { return this.iterLines(chunkSize); }
   async save(destination, chunkSize = 65536) {
     const { writeFile } = await import('node:fs/promises');
     await writeFile(destination, this._body);
@@ -84,6 +119,7 @@ export class Response {
 export class Client {
   constructor(options = {}) {
     if (!native) throw new HitCronetError(`Cannot load hitcronet native addon: ${nativeLoadError?.message ?? 'unknown error'}`);
+    const retry = retryConfig(options.retry);
     const tls = options.tls instanceof TLSConfig ? options.tls.toNativeOptions() : options.tls;
     const result = native.createClient({
       libraryPath: options.libraryPath,
@@ -99,7 +135,7 @@ export class Client {
     this._handle = result;
     this._closed = false;
     this.timeout = options.timeout ?? 30000;
-    this.retry = options.retry ?? 0;
+    this.retry = retry;
     this.followRedirects = options.followRedirects ?? true;
     this.maxRedirects = options.maxRedirects ?? 10;
     this.headers = { ...(options.headers ?? {}) };
@@ -108,6 +144,9 @@ export class Client {
   }
   async request(method, url, options = {}) {
     if (this._closed) throw new HitCronetError('Client is closed');
+    if (options.signal?.aborted) throw new RequestCancelled('Request cancelled');
+    if (options.signal !== undefined) throw new TypeError('AbortSignal cancellation is not implemented in the native binding yet');
+    const policy = retryConfig(options.retry === undefined ? this.retry : options.retry);
     if (typeof url !== 'string') throw new TypeError('url must be a string');
     if (this.baseUrl) url = new URL(url, this.baseUrl).href;
     if (!/^https?:\/\//i.test(url)) throw new TypeError('url must be an absolute http:// or https:// URL');
@@ -117,6 +156,12 @@ export class Client {
       followRedirects: options.followRedirects ?? this.followRedirects,
       maxRedirects: options.maxRedirects ?? this.maxRedirects,
     };
+    if (options.params !== undefined) {
+      const query = new URLSearchParams(options.params).toString();
+      if (query) url += (url.includes('?') ? '&' : '?');
+      if (query) url += query;
+      requestOptions.url = url;
+    }
     const headers = { ...this.headers, ...(options.headers ?? {}) };
     const cookie = [...this.cookies].map(([key, val]) => `${key}=${val}`).join('; ');
     if (cookie && !Object.keys(headers).some(key => key.toLowerCase() === 'cookie')) headers.cookie = cookie;
@@ -127,7 +172,7 @@ export class Client {
       requestOptions.body = Buffer.from(JSON.stringify(options.json));
       requestOptions.headers = { ...headers, 'content-type': 'application/json' };
     }
-    const attempts = options.retry ?? this.retry;
+    const attempts = policy.allowedMethods.includes(requestOptions.method) ? policy.maxRetries : 0;
     let lastError;
     for (let attempt = 0; attempt <= attempts; attempt += 1) {
       try {
@@ -139,15 +184,18 @@ export class Client {
           if (separator > 0) this.cookies.set(pair.slice(0, separator).trim(), pair.slice(separator + 1).trim());
         }
         response.retryCount = attempt;
-        if (response.status >= 500 && attempt < attempts) { await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt)); continue; }
+        if (policy.statusCodes.includes(response.status) && attempt < attempts) {
+          const delay = policy.delay(attempt + 1, response.headers.get('retry-after'));
+          await new Promise(resolve => setTimeout(resolve, delay * 1000)); continue;
+        }
         return response;
       } catch (error) {
         lastError = error;
-        if (attempt >= attempts) {
+        if (attempt >= attempts || error instanceof RequestCancelled) {
           const ErrorType = /timed out/i.test(error.message) ? RequestTimeout : /canceled/i.test(error.message) ? RequestCancelled : RequestError;
           throw new ErrorType(error.message, { cause: error });
         }
-        await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+        await new Promise(resolve => setTimeout(resolve, policy.delay(attempt + 1) * 1000));
       }
     }
     throw lastError;
@@ -158,6 +206,8 @@ export class Client {
   put(url, options) { return this.request('PUT', url, options); }
   patch(url, options) { return this.request('PATCH', url, options); }
   delete(url, options) { return this.request('DELETE', url, options); }
+  options(url, options) { return this.request('OPTIONS', url, options); }
+  get isClosed() { return this._closed; }
   async close() {
     if (!this._closed) { native.close(this._handle); this._closed = true; }
   }
@@ -171,6 +221,11 @@ export class Client {
   async [Symbol.asyncDispose]() { await this.close(); }
 }
 
+export class AsyncClient extends Client {
+  async aclose() { await this.close(); }
+  async [Symbol.asyncDispose]() { await this.close(); }
+}
+
 export async function request(method, url, options = {}) {
   const client = new Client(options);
   try { return await client.request(method, url, options); } finally { await client.close(); }
@@ -181,3 +236,4 @@ export const post = (url, options) => request('POST', url, options);
 export const put = (url, options) => request('PUT', url, options);
 export const patch = (url, options) => request('PATCH', url, options);
 export const del = (url, options) => request('DELETE', url, options);
+export const options = (url, options) => request('OPTIONS', url, options);
