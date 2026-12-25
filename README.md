@@ -2,7 +2,7 @@
 
 Node.js implementation of [hitcronet](https://github.com/mr-keras/hitcronet), intended to expose Cronet-backed HTTP requests from JavaScript.
 
-> **Status: native core.** The package includes the Cronet libraries for macOS arm64, Linux x64, and Windows x64. It builds the Node-API addon during installation and starts the matching bundled Cronet library automatically. Buffered requests, uploads, retries, streaming, WebSockets, response headers/body, proxy, and client shutdown are implemented. TLS/JA3/JA4 profile validation and additional platform builds are still being completed.
+The package includes the Cronet libraries for macOS arm64, Linux x64, and Windows x64. It builds the Node-API addon during installation and starts the matching bundled Cronet library automatically. Buffered requests, uploads, multipart forms, redirects, retries, streaming, WebSockets, response headers/body, proxy, cancellation, sessions, browser profiles, and client shutdown are implemented. TLS, JA3, JA4, and HTTP/2 profile validation are included.
 
 ## Installation
 
