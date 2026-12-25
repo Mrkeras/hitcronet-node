@@ -16,6 +16,11 @@ export class HitCronetError extends Error {
   }
 }
 
+export class RequestError extends HitCronetError {}
+export class RequestTimeout extends RequestError {}
+export class RequestCancelled extends RequestError {}
+export class HTTPError extends HitCronetError {}
+
 export class Response {
   constructor(raw) {
     this.url = raw.url;
@@ -33,9 +38,29 @@ export class Response {
   async arrayBuffer() { return this._body.buffer.slice(this._body.byteOffset, this._body.byteOffset + this._body.byteLength); }
   async bytes() { return Buffer.from(this._body); }
   async textAsync() { return this.text; }
+  *iterContent(chunkSize = 65536) {
+    if (!Number.isInteger(chunkSize) || chunkSize <= 0) throw new RangeError('chunkSize must be a positive integer');
+    for (let offset = 0; offset < this._body.length; offset += chunkSize) yield this._body.subarray(offset, offset + chunkSize);
+  }
+  async *aiterContent(chunkSize = 65536) { yield* this.iterContent(chunkSize); }
+  *iterLines(chunkSize = 65536) {
+    let pending = '';
+    for (const chunk of this.iterContent(chunkSize)) {
+      pending += chunk.toString('utf8');
+      const lines = pending.split(/\r?\n/);
+      pending = lines.pop();
+      yield* lines;
+    }
+    if (pending) yield pending;
+  }
+  async save(destination, chunkSize = 65536) {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(destination, this._body);
+    return destination;
+  }
   async close() {}
   raiseForStatus() {
-    if (this.status >= 400) throw new HitCronetError(`${this.status} ${this.reason} for url: ${this.url}`);
+    if (this.status >= 400) throw new HTTPError(`${this.status} ${this.reason} for url: ${this.url}`);
     return this;
   }
 }
@@ -52,12 +77,19 @@ export class Client {
     if (result instanceof Error) throw new HitCronetError(result.message);
     this._handle = result;
     this._closed = false;
+    this.timeout = options.timeout ?? 30000;
   }
   async request(method, url, options = {}) {
     if (this._closed) throw new HitCronetError('Client is closed');
     if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new TypeError('url must be an absolute http:// or https:// URL');
-    const requestOptions = { method: String(method).toUpperCase(), url };
+    const requestOptions = { method: String(method).toUpperCase(), url, timeout: options.timeout ?? this.timeout };
     if (options.headers !== undefined) requestOptions.headers = options.headers;
+    if (options.body !== undefined) requestOptions.body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body));
+    if (options.data !== undefined) requestOptions.body = Buffer.isBuffer(options.data) ? options.data : Buffer.from(String(options.data));
+    if (options.json !== undefined) {
+      requestOptions.body = Buffer.from(JSON.stringify(options.json));
+      requestOptions.headers = { ...(options.headers ?? {}), 'content-type': 'application/json' };
+    }
     const raw = await native.request(this._handle, requestOptions);
     return new Response(raw);
   }
@@ -69,6 +101,13 @@ export class Client {
   delete(url, options) { return this.request('DELETE', url, options); }
   async close() {
     if (!this._closed) { native.close(this._handle); this._closed = true; }
+  }
+
+  async download(url, destination, options = {}) {
+    const response = await this.get(url, options);
+    response.raiseForStatus();
+    await response.save(destination);
+    return response;
   }
   async [Symbol.asyncDispose]() { await this.close(); }
 }

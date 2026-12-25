@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <vector>
 #include <cstdio>
 
@@ -23,6 +24,10 @@ using ReadCompleted = void (*)(Ptr, Ptr, Ptr, Ptr, U64);
 using Succeeded = void (*)(Ptr, Ptr, Ptr);
 using Failed = void (*)(Ptr, Ptr, Ptr, Ptr);
 using Canceled = void (*)(Ptr, Ptr, Ptr);
+using UploadLength = int64_t (*)(Ptr);
+using UploadRead = void (*)(Ptr, Ptr, Ptr);
+using UploadRewind = void (*)(Ptr, Ptr);
+using UploadClose = void (*)(Ptr);
 
 struct Api {
   void* lib = nullptr;
@@ -72,6 +77,14 @@ struct Api {
   API(void, Buffer_InitWithAlloc, (Ptr, U64));
   API(Ptr, Buffer_GetData, (Ptr));
   API(U64, Buffer_GetSize, (Ptr));
+  API(Ptr, UploadDataProvider_CreateWith, (UploadLength, UploadRead, UploadRewind, UploadClose));
+  API(void, UploadDataProvider_Destroy, (Ptr));
+  API(void, UploadDataSink_OnReadSucceeded, (Ptr, U64, B));
+  API(void, UploadDataSink_OnReadError, (Ptr, const char*));
+  API(void, UploadDataSink_OnRewindSucceeded, (Ptr));
+  API(void, UploadDataSink_OnRewindError, (Ptr, const char*));
+  API(void, UrlRequestParams_upload_data_provider_set, (Ptr, Ptr));
+  API(void, UrlRequestParams_upload_data_provider_executor_set, (Ptr, Ptr));
   API(void, EngineParams_proxy_rules_set, (Ptr, const char*));
   API(void, EngineParams_skip_cert_verify_set, (Ptr, B));
 #undef API
@@ -96,6 +109,14 @@ static bool load_api(Api& a, const char* path, std::string& error) {
   LOAD(UrlResponseInfo_all_headers_list_at); LOAD(UrlResponseInfo_negotiated_protocol_get);
   LOAD(HttpHeader_name_get); LOAD(HttpHeader_value_get); LOAD(Buffer_Create); LOAD(Buffer_Destroy);
   LOAD(Buffer_InitWithAlloc); LOAD(Buffer_GetData); LOAD(Buffer_GetSize);
+  a.UploadDataProvider_CreateWith = reinterpret_cast<decltype(a.UploadDataProvider_CreateWith)>(dlsym(a.lib, "Cronet_UploadDataProvider_CreateWith"));
+  a.UploadDataProvider_Destroy = reinterpret_cast<decltype(a.UploadDataProvider_Destroy)>(dlsym(a.lib, "Cronet_UploadDataProvider_Destroy"));
+  a.UploadDataSink_OnReadSucceeded = reinterpret_cast<decltype(a.UploadDataSink_OnReadSucceeded)>(dlsym(a.lib, "Cronet_UploadDataSink_OnReadSucceeded"));
+  a.UploadDataSink_OnReadError = reinterpret_cast<decltype(a.UploadDataSink_OnReadError)>(dlsym(a.lib, "Cronet_UploadDataSink_OnReadError"));
+  a.UploadDataSink_OnRewindSucceeded = reinterpret_cast<decltype(a.UploadDataSink_OnRewindSucceeded)>(dlsym(a.lib, "Cronet_UploadDataSink_OnRewindSucceeded"));
+  a.UploadDataSink_OnRewindError = reinterpret_cast<decltype(a.UploadDataSink_OnRewindError)>(dlsym(a.lib, "Cronet_UploadDataSink_OnRewindError"));
+  a.UrlRequestParams_upload_data_provider_set = reinterpret_cast<decltype(a.UrlRequestParams_upload_data_provider_set)>(dlsym(a.lib, "Cronet_UrlRequestParams_upload_data_provider_set"));
+  a.UrlRequestParams_upload_data_provider_executor_set = reinterpret_cast<decltype(a.UrlRequestParams_upload_data_provider_executor_set)>(dlsym(a.lib, "Cronet_UrlRequestParams_upload_data_provider_executor_set"));
   a.EngineParams_proxy_rules_set = reinterpret_cast<decltype(a.EngineParams_proxy_rules_set)>(dlsym(a.lib, "Cronet_EngineParams_proxy_rules_set"));
   a.EngineParams_skip_cert_verify_set = reinterpret_cast<decltype(a.EngineParams_skip_cert_verify_set)>(dlsym(a.lib, "Cronet_EngineParams_skip_cert_verify_set"));
 #undef LOAD
@@ -106,10 +127,13 @@ struct Client;
 struct Request {
   Client* client;
   Ptr request = nullptr, params = nullptr, callback = nullptr, buffer = nullptr;
+  Ptr upload = nullptr;
   std::vector<void*> callbacks;
   std::string method, url;
   std::vector<std::pair<std::string, std::string>> headers;
   std::vector<unsigned char> body;
+  size_t body_offset = 0;
+  uint32_t timeout_ms = 0;
   std::vector<unsigned char> content;
   int status = 0;
   std::string response_url, reason, protocol;
@@ -130,6 +154,43 @@ struct Client {
 static std::mutex global_lock;
 static std::unordered_map<Ptr, Client*> executors;
 static std::unordered_map<Ptr, Request*> requests;
+static std::unordered_map<Ptr, Request*> upload_requests;
+
+static bool upload_available(const Api& api) {
+  return api.UploadDataProvider_CreateWith && api.UploadDataProvider_Destroy &&
+    api.UploadDataSink_OnReadSucceeded && api.UploadDataSink_OnReadError &&
+    api.UploadDataSink_OnRewindSucceeded && api.UploadDataSink_OnRewindError &&
+    api.UrlRequestParams_upload_data_provider_set && api.UrlRequestParams_upload_data_provider_executor_set;
+}
+
+static int64_t upload_length(Ptr provider) {
+  std::lock_guard<std::mutex> guard(global_lock);
+  auto it = upload_requests.find(provider);
+  return it == upload_requests.end() ? 0 : static_cast<int64_t>(it->second->body.size());
+}
+
+static void upload_read(Ptr provider, Ptr sink, Ptr buffer) {
+  Request* r = nullptr;
+  { std::lock_guard<std::mutex> guard(global_lock); auto it = upload_requests.find(provider); if (it != upload_requests.end()) r = it->second; }
+  if (!r) return;
+  try {
+    size_t available = r->body.size() - r->body_offset;
+    size_t amount = std::min<size_t>(available, r->client->api.Buffer_GetSize(buffer));
+    if (amount) std::memcpy(r->client->api.Buffer_GetData(buffer), r->body.data() + r->body_offset, amount);
+    r->body_offset += amount;
+    r->client->api.UploadDataSink_OnReadSucceeded(sink, amount, false);
+  } catch (...) { r->client->api.UploadDataSink_OnReadError(sink, "Unable to read request body"); }
+}
+
+static void upload_rewind(Ptr provider, Ptr sink) {
+  std::lock_guard<std::mutex> guard(global_lock);
+  auto it = upload_requests.find(provider);
+  if (it == upload_requests.end()) return;
+  it->second->body_offset = 0;
+  it->second->client->api.UploadDataSink_OnRewindSucceeded(sink);
+}
+
+static void upload_close(Ptr) {}
 
 static void execute(Ptr executor, Ptr runnable);
 
@@ -229,6 +290,12 @@ static void tsfn_call(napi_env env, napi_value, void*, void* data) {
   napi_release_threadsafe_function(r->tsfn, napi_tsfn_release);
   r->tsfn = nullptr;
   { std::lock_guard<std::mutex> guard(global_lock); requests.erase(r->callback); }
+  if (r->upload) {
+    std::lock_guard<std::mutex> guard(global_lock);
+    upload_requests.erase(r->upload);
+    r->client->api.UploadDataProvider_Destroy(r->upload);
+    r->upload = nullptr;
+  }
   // Cronet owns the buffer after UrlRequest_Read; it is released on the
   // terminal callback. Destroying it here double-frees on some builds.
   r->client->api.UrlRequest_Destroy(r->request);
@@ -277,6 +344,15 @@ static napi_value request(napi_env env, napi_callback_info info) {
   napi_value value; size_t n;
   napi_get_named_property(env, argv[1], "method", &value); napi_get_value_string_utf8(env, value, nullptr, 0, &n); r->method.resize(n); napi_get_value_string_utf8(env, value, r->method.data(), n + 1, &n);
   napi_get_named_property(env, argv[1], "url", &value); napi_get_value_string_utf8(env, value, nullptr, 0, &n); r->url.resize(n); napi_get_value_string_utf8(env, value, r->url.data(), n + 1, &n);
+  bool has_body = false; napi_has_named_property(env, argv[1], "body", &has_body);
+  if (has_body) {
+    napi_get_named_property(env, argv[1], "body", &value);
+    void* data = nullptr; size_t length = 0;
+    if (napi_get_buffer_info(env, value, &data, &length) == napi_ok) r->body.assign(static_cast<unsigned char*>(data), static_cast<unsigned char*>(data) + length);
+    else { napi_get_value_string_utf8(env, value, nullptr, 0, &length); r->body.resize(length); napi_get_value_string_utf8(env, value, reinterpret_cast<char*>(r->body.data()), length + 1, &length); }
+  }
+  bool has_timeout = false; napi_has_named_property(env, argv[1], "timeout", &has_timeout);
+  if (has_timeout) { napi_get_named_property(env, argv[1], "timeout", &value); double timeout = 0; napi_get_value_double(env, value, &timeout); if (timeout > 0) r->timeout_ms = static_cast<uint32_t>(timeout); }
   bool has_headers = false;
   napi_has_named_property(env, argv[1], "headers", &has_headers);
   if (has_headers) {
@@ -312,8 +388,24 @@ static napi_value request(napi_env env, napi_callback_info info) {
   Redirect red = [](Ptr, Ptr, Ptr, const char*) {};
   r->callback = c->api.UrlRequestCallback_CreateWith(red, response_started, read_completed, succeeded_callback, failed_callback, canceled_callback);
   { std::lock_guard<std::mutex> guard(global_lock); requests[r->callback] = r; }
+  if (!r->body.empty()) {
+    if (!upload_available(c->api)) { finish_request(r, "This Cronet library does not export upload APIs"); return promise; }
+    r->upload = c->api.UploadDataProvider_CreateWith(upload_length, upload_read, upload_rewind, upload_close);
+    { std::lock_guard<std::mutex> guard(global_lock); upload_requests[r->upload] = r; }
+    c->api.UrlRequestParams_upload_data_provider_set(r->params, r->upload);
+    c->api.UrlRequestParams_upload_data_provider_executor_set(r->params, c->executor);
+  }
   if (c->api.UrlRequest_InitWithParams(r->request, c->engine, r->url.c_str(), r->params, r->callback, c->executor) != 0 ||
       c->api.UrlRequest_Start(r->request) != 0) finish_request(r, "Cronet UrlRequest_Start failed");
+  if (r->timeout_ms) {
+    Ptr callback_key = r->callback;
+    std::thread([callback_key, timeout = r->timeout_ms] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+      std::lock_guard<std::mutex> guard(global_lock);
+      auto it = requests.find(callback_key);
+      if (it != requests.end() && !it->second->done) it->second->client->api.UrlRequest_Cancel(it->second->request);
+    }).detach();
+  }
   return promise;
 }
 
