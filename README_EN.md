@@ -78,20 +78,7 @@ The package already contains the Cronet libraries. You do not need to download C
 
 The current package does not include macOS x64, Linux arm64, or Windows arm64 libraries. The Node process architecture must match the bundled platform directory.
 
-### Custom Cronet library
-
-Pass a custom dynamic library when creating a client:
-
-```js
-import { Client } from 'hitcronet';
-
-const client = new Client({
-  libraryPath: '/opt/cronet/libcronet.custom.dylib',
-});
-await client.close();
-```
-
-The library must export the Cronet C API used by this binding. Third-party notices for native libraries and profile data are in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+The Cronet libraries are installed with the npm package. The client automatically selects the library for the current OS and CPU, so users do not need to download, configure, or replace a Cronet library. Third-party notices for the bundled binaries and profile data are in [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
 
 ## Quick start
 
@@ -195,7 +182,6 @@ import {
 - `enableQuic`, `enableHttp2`, `enableBrotli`: protocol and compression switches.
 - `followRedirects`, `maxRedirects`: redirect policy; defaults are follow and 10.
 - `retry`: `RetryConfig`, a non-negative integer, or `null` to disable retries.
-- `libraryPath`: custom Cronet dynamic library path.
 
 Per-request options:
 

@@ -78,20 +78,7 @@ npm install hitcronet
 
 当前发布包不包含 macOS x64、Linux arm64 或 Windows arm64 动态库。Node 进程架构必须与平台目录匹配。
 
-### 自定义 Cronet 库
-
-可以在创建客户端时传入自定义动态库路径：
-
-```js
-import { Client } from 'hitcronet';
-
-const client = new Client({
-  libraryPath: '/opt/cronet/libcronet.custom.dylib',
-});
-await client.close();
-```
-
-自定义库必须导出本项目原生绑定使用的 Cronet C API；第三方动态库和 profile 数据的许可证见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)。
+Cronet 动态库已经随 npm 包安装，客户端会自动选择当前系统和 CPU 对应的库。用户不需要额外下载、配置或替换 Cronet 库。第三方二进制和 profile 数据的许可证见 [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt)。
 
 ## 🚀 快速开始
 
@@ -195,7 +182,6 @@ import {
 - `enableQuic`、`enableHttp2`、`enableBrotli`：协议和压缩开关。
 - `followRedirects`、`maxRedirects`：重定向策略，默认跟随、最多 10 次。
 - `retry`：`RetryConfig`、非负整数，或 `null` 禁用请求重试。
-- `libraryPath`：自定义 Cronet 动态库路径。
 
 请求级参数：
 
