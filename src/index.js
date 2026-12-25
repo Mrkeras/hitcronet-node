@@ -12,7 +12,7 @@ try {
 export class HitCronetError extends Error {
   constructor(message, options) {
     super(message, options);
-    this.name = 'HitCronetError';
+    this.name = new.target.name;
   }
 }
 
@@ -20,6 +20,22 @@ export class RequestError extends HitCronetError {}
 export class RequestTimeout extends RequestError {}
 export class RequestCancelled extends RequestError {}
 export class HTTPError extends HitCronetError {}
+
+export class TLSConfig {
+  constructor(options = {}) { this.options = { ...options }; }
+  toNativeOptions() { return { ...this.options }; }
+  static fromJA3(ja3, options = {}) { return new TLSConfig({ ...options, ja3 }); }
+  static fromJA4(ja4, options = {}) { return new TLSConfig({ ...options, ja4 }); }
+}
+
+export class RetryConfig {
+  constructor(options = {}) {
+    this.maxRetries = options.maxRetries ?? 3;
+    this.backoffFactor = options.backoffFactor ?? 0.5;
+    this.maxDelay = options.maxDelay ?? 30;
+    this.statusCodes = options.statusCodes ?? [429, 502, 503, 504];
+  }
+}
 
 export class Response {
   constructor(raw) {
@@ -68,30 +84,73 @@ export class Response {
 export class Client {
   constructor(options = {}) {
     if (!native) throw new HitCronetError(`Cannot load hitcronet native addon: ${nativeLoadError?.message ?? 'unknown error'}`);
+    const tls = options.tls instanceof TLSConfig ? options.tls.toNativeOptions() : options.tls;
     const result = native.createClient({
       libraryPath: options.libraryPath,
       userAgent: options.userAgent,
       proxy: options.proxy,
       verify: options.verify,
+      enableQuic: options.enableQuic,
+      enableHttp2: options.enableHttp2,
+      enableBrotli: options.enableBrotli,
+      experimentalOptions: options.experimentalOptions ?? (tls ? JSON.stringify({ hitcronet_tls_profile: tls }) : undefined),
     });
     if (result instanceof Error) throw new HitCronetError(result.message);
     this._handle = result;
     this._closed = false;
     this.timeout = options.timeout ?? 30000;
+    this.retry = options.retry ?? 0;
+    this.followRedirects = options.followRedirects ?? true;
+    this.maxRedirects = options.maxRedirects ?? 10;
+    this.headers = { ...(options.headers ?? {}) };
+    this.baseUrl = options.baseUrl ? String(options.baseUrl).replace(/\/$/, '') + '/' : null;
+    this.cookies = new Map(Object.entries(options.cookies ?? {}));
   }
   async request(method, url, options = {}) {
     if (this._closed) throw new HitCronetError('Client is closed');
-    if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new TypeError('url must be an absolute http:// or https:// URL');
-    const requestOptions = { method: String(method).toUpperCase(), url, timeout: options.timeout ?? this.timeout };
-    if (options.headers !== undefined) requestOptions.headers = options.headers;
+    if (typeof url !== 'string') throw new TypeError('url must be a string');
+    if (this.baseUrl) url = new URL(url, this.baseUrl).href;
+    if (!/^https?:\/\//i.test(url)) throw new TypeError('url must be an absolute http:// or https:// URL');
+    const requestOptions = {
+      method: String(method).toUpperCase(), url,
+      timeout: options.timeout ?? this.timeout,
+      followRedirects: options.followRedirects ?? this.followRedirects,
+      maxRedirects: options.maxRedirects ?? this.maxRedirects,
+    };
+    const headers = { ...this.headers, ...(options.headers ?? {}) };
+    const cookie = [...this.cookies].map(([key, val]) => `${key}=${val}`).join('; ');
+    if (cookie && !Object.keys(headers).some(key => key.toLowerCase() === 'cookie')) headers.cookie = cookie;
+    if (Object.keys(headers).length) requestOptions.headers = headers;
     if (options.body !== undefined) requestOptions.body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body));
     if (options.data !== undefined) requestOptions.body = Buffer.isBuffer(options.data) ? options.data : Buffer.from(String(options.data));
     if (options.json !== undefined) {
       requestOptions.body = Buffer.from(JSON.stringify(options.json));
-      requestOptions.headers = { ...(options.headers ?? {}), 'content-type': 'application/json' };
+      requestOptions.headers = { ...headers, 'content-type': 'application/json' };
     }
-    const raw = await native.request(this._handle, requestOptions);
-    return new Response(raw);
+    const attempts = options.retry ?? this.retry;
+    let lastError;
+    for (let attempt = 0; attempt <= attempts; attempt += 1) {
+      try {
+        const raw = await native.request(this._handle, requestOptions);
+        const response = new Response(raw);
+        for (const setCookie of response.headers.getSetCookie?.() ?? []) {
+          const pair = setCookie.split(';', 1)[0];
+          const separator = pair.indexOf('=');
+          if (separator > 0) this.cookies.set(pair.slice(0, separator).trim(), pair.slice(separator + 1).trim());
+        }
+        response.retryCount = attempt;
+        if (response.status >= 500 && attempt < attempts) { await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt)); continue; }
+        return response;
+      } catch (error) {
+        lastError = error;
+        if (attempt >= attempts) {
+          const ErrorType = /timed out/i.test(error.message) ? RequestTimeout : /canceled/i.test(error.message) ? RequestCancelled : RequestError;
+          throw new ErrorType(error.message, { cause: error });
+        }
+        await new Promise(resolve => setTimeout(resolve, 100 * 2 ** attempt));
+      }
+    }
+    throw lastError;
   }
   get(url, options) { return this.request('GET', url, options); }
   head(url, options) { return this.request('HEAD', url, options); }

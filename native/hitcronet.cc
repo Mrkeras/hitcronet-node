@@ -52,6 +52,7 @@ struct Api {
   API(void, UrlRequest_Destroy, (Ptr));
   API(I32, UrlRequest_InitWithParams, (Ptr, Ptr, const char*, Ptr, Ptr, Ptr));
   API(I32, UrlRequest_Start, (Ptr));
+  API(I32, UrlRequest_FollowRedirect, (Ptr));
   API(I32, UrlRequest_Read, (Ptr, Ptr));
   API(void, UrlRequest_Cancel, (Ptr));
   API(Ptr, UrlRequestParams_Create, ());
@@ -87,6 +88,7 @@ struct Api {
   API(void, UrlRequestParams_upload_data_provider_executor_set, (Ptr, Ptr));
   API(void, EngineParams_proxy_rules_set, (Ptr, const char*));
   API(void, EngineParams_skip_cert_verify_set, (Ptr, B));
+  API(void, EngineParams_experimental_options_set, (Ptr, const char*));
 #undef API
 };
 
@@ -100,6 +102,7 @@ static bool load_api(Api& a, const char* path, std::string& error) {
   LOAD(EngineParams_http_cache_mode_set); LOAD(EngineParams_user_agent_set); LOAD(Executor_CreateWith);
   LOAD(Executor_Destroy); LOAD(Runnable_Run); LOAD(Runnable_Destroy); LOAD(UrlRequest_Create);
   LOAD(UrlRequest_Destroy); LOAD(UrlRequest_InitWithParams); LOAD(UrlRequest_Start); LOAD(UrlRequest_Read);
+  LOAD(UrlRequest_FollowRedirect);
   LOAD(UrlRequest_Cancel); LOAD(UrlRequestParams_Create); LOAD(UrlRequestParams_Destroy);
   LOAD(UrlRequestParams_http_method_set); LOAD(UrlRequestParams_request_headers_add);
   LOAD(UrlRequestCallback_CreateWith); LOAD(UrlRequestCallback_Destroy); LOAD(HttpHeader_Create);
@@ -119,6 +122,7 @@ static bool load_api(Api& a, const char* path, std::string& error) {
   a.UrlRequestParams_upload_data_provider_executor_set = reinterpret_cast<decltype(a.UrlRequestParams_upload_data_provider_executor_set)>(dlsym(a.lib, "Cronet_UrlRequestParams_upload_data_provider_executor_set"));
   a.EngineParams_proxy_rules_set = reinterpret_cast<decltype(a.EngineParams_proxy_rules_set)>(dlsym(a.lib, "Cronet_EngineParams_proxy_rules_set"));
   a.EngineParams_skip_cert_verify_set = reinterpret_cast<decltype(a.EngineParams_skip_cert_verify_set)>(dlsym(a.lib, "Cronet_EngineParams_skip_cert_verify_set"));
+  a.EngineParams_experimental_options_set = reinterpret_cast<decltype(a.EngineParams_experimental_options_set)>(dlsym(a.lib, "Cronet_EngineParams_experimental_options_set"));
 #undef LOAD
   return true;
 }
@@ -134,6 +138,10 @@ struct Request {
   std::vector<unsigned char> body;
   size_t body_offset = 0;
   uint32_t timeout_ms = 0;
+  std::atomic<bool> timed_out{false};
+  bool follow_redirects = true;
+  uint32_t max_redirects = 10;
+  uint32_t redirects = 0;
   std::vector<unsigned char> content;
   int status = 0;
   std::string response_url, reason, protocol;
@@ -224,6 +232,16 @@ static void response_started(Ptr callback, Ptr, Ptr info) {
   if (r->client->api.UrlRequest_Read(r->request, r->buffer) != 0) finish_request(r, "Cronet UrlRequest_Read failed");
 }
 
+static void redirect_received(Ptr callback, Ptr, Ptr, const char* location) {
+  Request* r = request_from_callback(callback);
+  if (!r || r->done) return;
+  if (!r->follow_redirects || r->redirects++ >= r->max_redirects) {
+    finish_request(r, "Cronet redirect limit exceeded");
+    return;
+  }
+  if (r->client->api.UrlRequest_FollowRedirect(r->request) != 0) finish_request(r, "Cronet UrlRequest_FollowRedirect failed");
+}
+
 static void read_completed(Ptr callback, Ptr, Ptr, Ptr buffer, U64 size) {
   Request* r = request_from_callback(callback);
   if (!r || r->done) return;
@@ -242,7 +260,10 @@ static void failed_callback(Ptr callback, Ptr, Ptr, Ptr error) {
   if (error) message += " (native error)";
   finish_request(r, message.c_str());
 }
-static void canceled_callback(Ptr callback, Ptr, Ptr) { finish_request(request_from_callback(callback), "Cronet request canceled"); }
+static void canceled_callback(Ptr callback, Ptr, Ptr) {
+  Request* r = request_from_callback(callback);
+  if (r) finish_request(r, r->timed_out ? "Cronet request timed out" : "Cronet request canceled");
+}
 
 static void execute(Ptr executor, Ptr runnable) {
   Client* c = nullptr;
@@ -317,8 +338,15 @@ static napi_value create_client(napi_env env, napi_callback_info info) {
   if (!load_api(c->api, path.c_str(), error)) { delete c; return make_error(env, error.c_str()); }
   c->engine = c->api.Engine_Create(); Ptr params = c->api.EngineParams_Create();
   c->api.EngineParams_enable_check_result_set(params, false);
-  c->api.EngineParams_enable_quic_set(params, true); c->api.EngineParams_enable_http2_set(params, true);
-  c->api.EngineParams_enable_brotli_set(params, true); c->api.EngineParams_http_cache_mode_set(params, 0);
+  bool enable_quic = true, enable_http2 = true, enable_brotli = true;
+  if (argc) {
+    bool has = false; napi_value option;
+    napi_has_named_property(env, argv[0], "enableQuic", &has); if (has) { napi_get_named_property(env, argv[0], "enableQuic", &option); napi_get_value_bool(env, option, &enable_quic); }
+    napi_has_named_property(env, argv[0], "enableHttp2", &has); if (has) { napi_get_named_property(env, argv[0], "enableHttp2", &option); napi_get_value_bool(env, option, &enable_http2); }
+    napi_has_named_property(env, argv[0], "enableBrotli", &has); if (has) { napi_get_named_property(env, argv[0], "enableBrotli", &option); napi_get_value_bool(env, option, &enable_brotli); }
+  }
+  c->api.EngineParams_enable_quic_set(params, enable_quic); c->api.EngineParams_enable_http2_set(params, enable_http2);
+  c->api.EngineParams_enable_brotli_set(params, enable_brotli); c->api.EngineParams_http_cache_mode_set(params, 0);
   if (argc) {
     bool has = false; napi_value value;
     napi_has_named_property(env, argv[0], "userAgent", &has);
@@ -327,6 +355,8 @@ static napi_value create_client(napi_env env, napi_callback_info info) {
     if (has && c->api.EngineParams_proxy_rules_set) { napi_get_named_property(env, argv[0], "proxy", &value); size_t n = 0; napi_get_value_string_utf8(env, value, nullptr, 0, &n); std::string proxy(n, '\0'); napi_get_value_string_utf8(env, value, proxy.data(), n + 1, &n); c->api.EngineParams_proxy_rules_set(params, proxy.c_str()); }
     napi_has_named_property(env, argv[0], "verify", &has);
     if (has && c->api.EngineParams_skip_cert_verify_set) { bool verify = true; napi_get_named_property(env, argv[0], "verify", &value); napi_get_value_bool(env, value, &verify); if (!verify) c->api.EngineParams_skip_cert_verify_set(params, true); }
+    napi_has_named_property(env, argv[0], "experimentalOptions", &has);
+    if (has && c->api.EngineParams_experimental_options_set) { napi_get_named_property(env, argv[0], "experimentalOptions", &value); size_t n = 0; napi_get_value_string_utf8(env, value, nullptr, 0, &n); std::string options(n, '\0'); napi_get_value_string_utf8(env, value, options.data(), n + 1, &n); c->api.EngineParams_experimental_options_set(params, options.c_str()); }
   }
   I32 code = c->api.Engine_StartWithParams(c->engine, params); c->api.EngineParams_Destroy(params);
   if (code != 0) { c->api.Engine_Destroy(c->engine); delete c; return make_error(env, "Cronet Engine_StartWithParams failed"); }
@@ -353,6 +383,10 @@ static napi_value request(napi_env env, napi_callback_info info) {
   }
   bool has_timeout = false; napi_has_named_property(env, argv[1], "timeout", &has_timeout);
   if (has_timeout) { napi_get_named_property(env, argv[1], "timeout", &value); double timeout = 0; napi_get_value_double(env, value, &timeout); if (timeout > 0) r->timeout_ms = static_cast<uint32_t>(timeout); }
+  bool has_follow = false; napi_has_named_property(env, argv[1], "followRedirects", &has_follow);
+  if (has_follow) { napi_get_named_property(env, argv[1], "followRedirects", &value); napi_get_value_bool(env, value, &r->follow_redirects); }
+  bool has_max_redirects = false; napi_has_named_property(env, argv[1], "maxRedirects", &has_max_redirects);
+  if (has_max_redirects) { napi_get_named_property(env, argv[1], "maxRedirects", &value); uint32_t max = 10; napi_get_value_uint32(env, value, &max); r->max_redirects = max; }
   bool has_headers = false;
   napi_has_named_property(env, argv[1], "headers", &has_headers);
   if (has_headers) {
@@ -385,8 +419,7 @@ static napi_value request(napi_env env, napi_callback_info info) {
     c->api.HttpHeader_name_set(header, entry.first.c_str()); c->api.HttpHeader_value_set(header, entry.second.c_str());
     c->api.UrlRequestParams_request_headers_add(r->params, header); c->api.HttpHeader_Destroy(header);
   }
-  Redirect red = [](Ptr, Ptr, Ptr, const char*) {};
-  r->callback = c->api.UrlRequestCallback_CreateWith(red, response_started, read_completed, succeeded_callback, failed_callback, canceled_callback);
+  r->callback = c->api.UrlRequestCallback_CreateWith(redirect_received, response_started, read_completed, succeeded_callback, failed_callback, canceled_callback);
   { std::lock_guard<std::mutex> guard(global_lock); requests[r->callback] = r; }
   if (!r->body.empty()) {
     if (!upload_available(c->api)) { finish_request(r, "This Cronet library does not export upload APIs"); return promise; }
@@ -403,7 +436,10 @@ static napi_value request(napi_env env, napi_callback_info info) {
       std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
       std::lock_guard<std::mutex> guard(global_lock);
       auto it = requests.find(callback_key);
-      if (it != requests.end() && !it->second->done) it->second->client->api.UrlRequest_Cancel(it->second->request);
+      if (it != requests.end() && !it->second->done) {
+        it->second->timed_out = true;
+        it->second->client->api.UrlRequest_Cancel(it->second->request);
+      }
     }).detach();
   }
   return promise;
