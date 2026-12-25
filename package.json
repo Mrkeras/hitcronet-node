@@ -1,0 +1,11 @@
+{
+  "name": "hitcronet-node",
+  "version": "0.1.0",
+  "description": "Node.js bindings for hitcronet and the Chromium Cronet network stack",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test", "lint": "node --check src/index.js" },
+  "license": "MIT"
+}
